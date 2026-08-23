@@ -379,7 +379,7 @@ void showStatus(AppState& app, const std::string& message, Color color) {
     app.statusUntil = GetTime() + 5.0;
 }
 
-void saveAndApply(AppState& app) {
+void useSelectedProvider(AppState& app) {
     commitEdit(app);
     if (app.data.providers.empty()) {
         showStatus(app, "Add a provider before applying", Palette{}.danger);
@@ -550,15 +550,6 @@ void drawMainPanel(AppState& app, const Palette& palette, int width, int height)
     drawText("Configuration", left, 32, 26, palette.text);
     drawText("Choose which Codex provider should be active", left, 66, 14, palette.muted);
 
-    const Rectangle saveButton = {static_cast<float>(width - 224), 28, 190, 44};
-    drawButton(saveButton, "Save & Apply", palette, true);
-    if (app.dirty) {
-        drawText("UNSAVED", width - 224, 12, 11, palette.accent);
-    }
-    if (clicked(saveButton)) {
-        saveAndApply(app);
-    }
-
     const Rectangle pathPanel = {left, 104, static_cast<float>(width - left - 34), 52};
     drawPanel(pathPanel, palette.panel, palette.border);
     drawLabel("CONFIG FILE", left + 16, 116, palette.muted);
@@ -576,14 +567,15 @@ void drawMainPanel(AppState& app, const Palette& palette, int width, int height)
     const std::string providerName = provider.name.empty() ? "Provider" : provider.name;
     drawText(providerName, left + 22, 205, 19, palette.text);
     const int badgeX = left + 22 + measureText(providerName, 19) + 14;
-    if (providerActive) {
-        drawPanel({static_cast<float>(badgeX), 202, 78, 24},
-                   withAlpha(palette.success, 38), withAlpha(palette.success, 100));
-        drawText("ACTIVE", badgeX + 11, 208, 11, palette.success);
-    } else if (defaultProvider) {
-        drawPanel({static_cast<float>(badgeX), 202, 84, 24},
-                   withAlpha(palette.accent, 34), withAlpha(palette.accent, 100));
-        drawText("BUILT-IN", badgeX + 9, 208, 11, palette.accent);
+    const std::string badgeText = providerActive ? "ACTIVE" : (defaultProvider ? "BUILT-IN" : "");
+    if (!badgeText.empty()) {
+        const int badgeWidth = measureText(badgeText, 11) + 18;
+        const bool successBadge = providerActive;
+        drawPanel({static_cast<float>(badgeX), 202, static_cast<float>(badgeWidth), 24},
+                  successBadge ? withAlpha(palette.success, 38) : withAlpha(palette.accent, 34),
+                  successBadge ? withAlpha(palette.success, 100) : withAlpha(palette.accent, 100));
+        drawText(badgeText, badgeX + 9, 208, 11,
+                 successBadge ? palette.success : palette.accent);
     }
     drawText(defaultProvider ? "Codex built-in OpenAI provider | ChatGPT account login"
                              : "Provider identity and transport settings",
@@ -601,15 +593,7 @@ void drawMainPanel(AppState& app, const Palette& palette, int width, int height)
     drawButton(applyButton, providerActive ? "Currently active" : "Use this provider", palette,
                !providerActive, !providerActive);
     if (!providerActive && clicked(applyButton)) {
-        commitEdit(app);
-        app.data.activeProvider = defaultProvider ? "" : provider.id;
-        if (!provider.model.empty()) {
-            app.data.model = provider.model;
-        }
-        app.dirty = true;
-        showStatus(app, defaultProvider ? "Default selected. Save to use ChatGPT login"
-                                        : "Provider selected. Save to apply it",
-                   palette.accent);
+        useSelectedProvider(app);
     }
     drawText(defaultProvider ? "Uses the Codex ChatGPT account; no API key variable is needed."
                              : "API key name only; the secret stays in your environment.",
@@ -620,7 +604,7 @@ void drawMainPanel(AppState& app, const Palette& palette, int width, int height)
     drawPanel(activity, palette.panel, palette.border);
     DrawCircle(left + 25, static_cast<int>(activity.y + 32), 5, app.dirty ? palette.accent : app.statusColor);
     drawLabel("ACTIVITY", left + 42, static_cast<int>(activity.y + 12), palette.muted);
-    drawText(app.dirty ? "Unsaved changes - save to apply" : app.status,
+    drawText(app.dirty ? "Unsaved changes - use the selected provider to save" : app.status,
              left + 42, static_cast<int>(activity.y + 31), 14, palette.text);
 }
 
@@ -697,11 +681,11 @@ int main() {
         ClearBackground(palette.background);
         drawSidebar(app, palette, height);
         drawMainPanel(app, palette, width, height);
-        drawText("Ctrl+S  Apply", 340, height - 28, 12, palette.muted);
+        drawText("Ctrl+S  Use provider", 340, height - 28, 12, palette.muted);
         EndDrawing();
 
         if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_S)) {
-            saveAndApply(app);
+            useSelectedProvider(app);
         }
         if (IsKeyPressed(KEY_F2)) {
             openConfigFolder(app.configPath);
