@@ -8,6 +8,7 @@ Codex API Switcher is a Windows desktop utility written in C++20 with raylib and
 - A fixed, non-removable `Default` provider for Codex's built-in `openai` provider and ChatGPT account login.
 - Add, edit, select, and remove custom providers.
 - Microsoft YaHei regular UI font with SDF and high-DPI rendering.
+- Text fields support mouse drag selection, `Ctrl+C`, `Ctrl+V`, `Ctrl+A`, `Ctrl+Z`, arrow keys, and held `Backspace` deletion.
 - `Ctrl+S` to use and save the selected provider; `F2` to reveal the configuration file on Windows.
 - Stores API key environment variable names only; never stores API key values.
 - Preserves unrelated TOML tables when updating managed configuration entries.
@@ -91,6 +92,8 @@ cmake --build build-vs2026 --config Release
 3. Select `Default` to restore Codex's built-in ChatGPT login provider.
 4. Select `Add provider` to create a custom profile and enter its model, base URL, and environment variable name.
 5. Select `Use this provider` to write the configuration and make it active. `Ctrl+S` performs the same action for the selected provider.
+
+Editing a provider changes the in-memory draft only. Changes are persisted to `config.toml` when you select `Use this provider` or press `Ctrl+S`.
 
 Back up `%USERPROFILE%\.codex\config.toml` before making the first change to a real configuration.
 

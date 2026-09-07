@@ -49,6 +49,12 @@ struct Palette {
     Color field = {17, 21, 27, 255};
 };
 
+struct EditSnapshot {
+    std::string text;
+    int cursorPosition = 0;
+    int selectionAnchor = 0;
+};
+
 struct AppState {
     ConfigData data;
     ConfigManager manager;
@@ -58,6 +64,11 @@ struct AppState {
     int selected = 0;
     int editField = -1;
     std::string draft;
+    int cursorPosition = 0;
+    int selectionAnchor = 0;
+    bool draggingSelection = false;
+    double backspaceRepeatAt = 0.0;
+    std::vector<EditSnapshot> editUndoHistory;
     bool dirty = false;
     double statusUntil = 0.0;
 };
@@ -227,6 +238,41 @@ int measureText(const std::string& text, int size) {
     return MeasureText(text.c_str(), static_cast<int>(scaledTextSize(size)));
 }
 
+int editSelectionStart(const AppState& app) {
+    return std::min(app.cursorPosition, app.selectionAnchor);
+}
+
+int editSelectionEnd(const AppState& app) {
+    return std::max(app.cursorPosition, app.selectionAnchor);
+}
+
+bool hasEditSelection(const AppState& app) {
+    return app.cursorPosition != app.selectionAnchor;
+}
+
+void resetEditInteraction(AppState& app) {
+    app.cursorPosition = 0;
+    app.selectionAnchor = 0;
+    app.draggingSelection = false;
+    app.backspaceRepeatAt = 0.0;
+    app.editUndoHistory.clear();
+}
+
+int textIndexAtX(const std::string& text, int size, float x) {
+    if (x <= 0.0f) {
+        return 0;
+    }
+    int previousWidth = 0;
+    for (int index = 1; index <= static_cast<int>(text.size()); ++index) {
+        const int currentWidth = measureText(text.substr(0, index), size);
+        if (x < (previousWidth + currentWidth) / 2.0f) {
+            return index - 1;
+        }
+        previousWidth = currentWidth;
+    }
+    return static_cast<int>(text.size());
+}
+
 void drawLabel(const std::string& text, int x, int y, Color color) {
     drawText(text, x, y, 13, color);
 }
@@ -323,6 +369,7 @@ void commitEdit(AppState& app) {
     }
     app.editField = -1;
     app.draft.clear();
+    resetEditInteraction(app);
 }
 
 void beginEdit(AppState& app, int field) {
@@ -336,7 +383,93 @@ void beginEdit(AppState& app, int field) {
         commitEdit(app);
         app.editField = field;
         app.draft = providerValue(app.data.providers[app.selected], field);
+        app.cursorPosition = static_cast<int>(app.draft.size());
+        app.selectionAnchor = app.cursorPosition;
+        app.draggingSelection = false;
+        app.backspaceRepeatAt = 0.0;
     }
+}
+
+void deleteEditSelection(AppState& app) {
+    if (!hasEditSelection(app)) {
+        return;
+    }
+    const int start = editSelectionStart(app);
+    app.editUndoHistory.push_back({app.draft, app.cursorPosition, app.selectionAnchor});
+    app.draft.erase(static_cast<std::size_t>(start),
+                    static_cast<std::size_t>(editSelectionEnd(app) - start));
+    app.cursorPosition = start;
+    app.selectionAnchor = start;
+    app.dirty = true;
+}
+
+void insertEditText(AppState& app, const std::string& text) {
+    std::string filtered;
+    filtered.reserve(text.size());
+    for (const unsigned char character : text) {
+        if (character >= 32 && character <= 126) {
+            filtered.push_back(static_cast<char>(character));
+        }
+    }
+    if (filtered.empty()) {
+        return;
+    }
+
+    const int start = editSelectionStart(app);
+    const int end = editSelectionEnd(app);
+    const std::size_t remaining = 180U -
+        (app.draft.size() - static_cast<std::size_t>(end - start));
+    filtered.resize(std::min(filtered.size(), remaining));
+    if (filtered.empty()) {
+        return;
+    }
+
+    app.editUndoHistory.push_back({app.draft, app.cursorPosition, app.selectionAnchor});
+    app.draft.replace(static_cast<std::size_t>(start),
+                      static_cast<std::size_t>(end - start), filtered);
+    app.cursorPosition = start + static_cast<int>(filtered.size());
+    app.selectionAnchor = app.cursorPosition;
+    app.dirty = true;
+}
+
+bool deletePreviousEditCharacter(AppState& app) {
+    if (hasEditSelection(app)) {
+        deleteEditSelection(app);
+        return true;
+    }
+    if (app.cursorPosition <= 0) {
+        return false;
+    }
+    app.editUndoHistory.push_back({app.draft, app.cursorPosition, app.selectionAnchor});
+    app.draft.erase(static_cast<std::size_t>(app.cursorPosition - 1), 1);
+    --app.cursorPosition;
+    app.selectionAnchor = app.cursorPosition;
+    app.dirty = true;
+    return true;
+}
+
+bool isControlDown() {
+    return IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+}
+
+bool isShiftDown() {
+    return IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+}
+
+void undoEdit(AppState& app) {
+    if (app.editUndoHistory.empty()) {
+        return;
+    }
+
+    const EditSnapshot& snapshot = app.editUndoHistory.back();
+    app.draft = snapshot.text;
+    const int textLength = static_cast<int>(app.draft.size());
+    app.cursorPosition = std::clamp(snapshot.cursorPosition, 0, textLength);
+    app.selectionAnchor = std::clamp(snapshot.selectionAnchor, 0, textLength);
+    app.editUndoHistory.pop_back();
+    app.draggingSelection = false;
+    app.backspaceRepeatAt = 0.0;
+    app.dirty = true;
 }
 
 void captureTextInput(AppState& app) {
@@ -350,24 +483,81 @@ void captureTextInput(AppState& app) {
     if (IsKeyPressed(KEY_ESCAPE)) {
         app.editField = -1;
         app.draft.clear();
+        resetEditInteraction(app);
         return;
     }
-    if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_A)) {
-        app.draft.clear();
+
+    if (isControlDown() && IsKeyPressed(KEY_Z)) {
+        undoEdit(app);
+        return;
     }
-    if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_V)) {
+    if (isControlDown() && IsKeyPressed(KEY_A)) {
+        app.selectionAnchor = 0;
+        app.cursorPosition = static_cast<int>(app.draft.size());
+        return;
+    }
+    if (isControlDown() && IsKeyPressed(KEY_C)) {
+        if (hasEditSelection(app)) {
+            SetClipboardText(app.draft.substr(static_cast<std::size_t>(editSelectionStart(app)),
+                                              static_cast<std::size_t>(editSelectionEnd(app) - editSelectionStart(app))).c_str());
+        }
+        return;
+    }
+    if (isControlDown() && IsKeyPressed(KEY_V)) {
         const char* clipboard = GetClipboardText();
         if (clipboard != nullptr) {
-            app.draft += clipboard;
+            insertEditText(app, clipboard);
+        }
+        return;
+    }
+
+    const bool shiftDown = isShiftDown();
+    if (IsKeyPressed(KEY_LEFT)) {
+        if (!shiftDown && hasEditSelection(app)) {
+            app.cursorPosition = editSelectionStart(app);
+            app.selectionAnchor = app.cursorPosition;
+        } else if (app.cursorPosition > 0) {
+            --app.cursorPosition;
+            if (!shiftDown) {
+                app.selectionAnchor = app.cursorPosition;
+            }
+        }
+    } else if (IsKeyPressed(KEY_RIGHT)) {
+        if (!shiftDown && hasEditSelection(app)) {
+            app.cursorPosition = editSelectionEnd(app);
+            app.selectionAnchor = app.cursorPosition;
+        } else if (app.cursorPosition < static_cast<int>(app.draft.size())) {
+            ++app.cursorPosition;
+            if (!shiftDown) {
+                app.selectionAnchor = app.cursorPosition;
+            }
+        }
+    } else if (IsKeyPressed(KEY_HOME)) {
+        app.cursorPosition = 0;
+        if (!shiftDown) {
+            app.selectionAnchor = app.cursorPosition;
+        }
+    } else if (IsKeyPressed(KEY_END)) {
+        app.cursorPosition = static_cast<int>(app.draft.size());
+        if (!shiftDown) {
+            app.selectionAnchor = app.cursorPosition;
         }
     }
-    if (IsKeyPressed(KEY_BACKSPACE) && !app.draft.empty()) {
-        app.draft.pop_back();
+
+    if (IsKeyPressed(KEY_BACKSPACE)) {
+        deletePreviousEditCharacter(app);
+        app.backspaceRepeatAt = GetTime() + 0.35;
+    } else if (IsKeyDown(KEY_BACKSPACE) && GetTime() >= app.backspaceRepeatAt) {
+        deletePreviousEditCharacter(app);
+        app.backspaceRepeatAt = GetTime() + 0.05;
+    } else if (!IsKeyDown(KEY_BACKSPACE)) {
+        app.backspaceRepeatAt = 0.0;
     }
+
     int character = GetCharPressed();
     while (character > 0) {
-        if (character >= 32 && character <= 126 && app.draft.size() < 180) {
-            app.draft.push_back(static_cast<char>(character));
+        if (character >= 32 && character <= 126) {
+            insertEditText(app, std::string(1, static_cast<char>(character)));
         }
         character = GetCharPressed();
     }
@@ -470,6 +660,31 @@ void drawButton(Rectangle rectangle, const std::string& text, const Palette& pal
              !enabled ? palette.muted : (primary ? palette.background : palette.text));
 }
 
+void updateFieldMouseSelection(AppState& app, int field, Rectangle rectangle, bool editable) {
+    if (!editable) {
+        return;
+    }
+
+    if (app.editField == field && app.draggingSelection) {
+        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+            const float textX = rectangle.x + 14.0f;
+            app.cursorPosition = textIndexAtX(app.draft, 15, GetMousePosition().x - textX);
+        } else {
+            app.draggingSelection = false;
+        }
+    }
+
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(GetMousePosition(), rectangle)) {
+        if (app.editField != field) {
+            beginEdit(app, field);
+        }
+        const float textX = rectangle.x + 14.0f;
+        app.cursorPosition = textIndexAtX(app.draft, 15, GetMousePosition().x - textX);
+        app.selectionAnchor = app.cursorPosition;
+        app.draggingSelection = true;
+    }
+}
+
 void drawSidebar(AppState& app, const Palette& palette, int height) {
     DrawRectangle(0, 0, 304, height, palette.sidebar);
     DrawRectangle(303, 0, 1, height, palette.border);
@@ -517,32 +732,43 @@ void drawSidebar(AppState& app, const Palette& palette, int height) {
 
 void drawField(AppState& app, const Palette& palette, const std::string& label, int field, Rectangle rectangle) {
     drawLabel(label, static_cast<int>(rectangle.x), static_cast<int>(rectangle.y - 20), palette.muted);
-    const bool active = app.editField == field;
     const bool isHovered = hovered(rectangle);
     const bool editable = app.selected >= 0 && app.selected < static_cast<int>(app.data.providers.size()) &&
                           isFieldEditable(app.data.providers[app.selected], field);
+    updateFieldMouseSelection(app, field, rectangle, editable);
+    const bool active = app.editField == field;
     const Color fill = active ? Color{20, 33, 46, 255} : (editable ? palette.field : palette.panelRaised);
     const Color outline = active ? palette.accent :
                           (editable && isHovered ? withAlpha(palette.accent, 120) : palette.border);
     drawPanel(rectangle, fill, outline);
-    std::string value;
+    std::string value = app.selected >= 0 && app.selected < static_cast<int>(app.data.providers.size())
+        ? providerValue(app.data.providers[app.selected], field)
+        : std::string{};
     if (active) {
         value = app.draft;
-    } else if (app.selected >= 0 && app.selected < static_cast<int>(app.data.providers.size())) {
-        value = providerValue(app.data.providers[app.selected], field);
     }
-    if (value.empty()) {
-        value = "Not set";
+    const bool placeholder = value.empty();
+    const std::string displayValue = placeholder ? "Not set" : value;
+    const int textX = static_cast<int>(rectangle.x + 14);
+    const int textY = static_cast<int>(rectangle.y + 13);
+
+    BeginScissorMode(static_cast<int>(rectangle.x + 1), static_cast<int>(rectangle.y + 1),
+                     static_cast<int>(rectangle.width - 2), static_cast<int>(rectangle.height - 2));
+    if (active && hasEditSelection(app)) {
+        const int selectionX = textX + measureText(app.draft.substr(
+            0, static_cast<std::size_t>(editSelectionStart(app))), 15);
+        const int selectionEndX = textX + measureText(app.draft.substr(
+            0, static_cast<std::size_t>(editSelectionEnd(app))), 15);
+        DrawRectangle(selectionX, static_cast<int>(rectangle.y + 9), selectionEndX - selectionX, 27,
+                      withAlpha(palette.accent, 105));
     }
-    drawText(value, static_cast<int>(rectangle.x + 14), static_cast<int>(rectangle.y + 13), 15,
-             value == "Not set" ? palette.muted : palette.text);
+    drawText(displayValue, textX, textY, 15, placeholder ? palette.muted : palette.text);
     if (active && static_cast<int>(GetTime() * 2) % 2 == 0) {
-        const int cursorX = static_cast<int>(rectangle.x + 14 + measureText(value, 15));
+        const int cursorX = textX + measureText(app.draft.substr(0,
+            static_cast<std::size_t>(app.cursorPosition)), 15);
         DrawRectangle(cursorX, static_cast<int>(rectangle.y + 11), 1, 19, palette.accent);
     }
-    if (editable && clicked(rectangle)) {
-        beginEdit(app, field);
-    }
+    EndScissorMode();
 }
 
 void drawMainPanel(AppState& app, const Palette& palette, int width, int height) {
