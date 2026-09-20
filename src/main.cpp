@@ -78,9 +78,16 @@ bool gAppFontLoaded = false;
 bool gAppFontUsesSdf = false;
 Shader gAppFontShader = {};
 bool gAppFontShaderLoaded = false;
+float gUiScale = 1.0f;
 constexpr float kUiTextScale = 1.28f;
 constexpr int kFontAtlasSize = 64;
 constexpr int kRoundedSegments = 24;
+constexpr int kDefaultWindowWidth = 1200;
+constexpr int kDefaultWindowHeight = 760;
+constexpr int kMinimumLayoutWidth = 960;
+constexpr int kMinimumLayoutHeight = 640;
+constexpr int kMinimumWindowWidth = 720;
+constexpr int kMinimumWindowHeight = 480;
 
 constexpr const char* kSdfFragmentShader = R"GLSL(#version 330
 in vec2 fragTexCoord;
@@ -284,12 +291,17 @@ void drawPanel(Rectangle rectangle, Color color, Color outline = {0, 0, 0, 0}) {
     }
 }
 
+Vector2 uiMousePosition() {
+    const Vector2 position = GetMousePosition();
+    return {position.x / gUiScale, position.y / gUiScale};
+}
+
 bool clicked(Rectangle rectangle) {
-    return CheckCollisionPointRec(GetMousePosition(), rectangle) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    return CheckCollisionPointRec(uiMousePosition(), rectangle) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
 bool hovered(Rectangle rectangle) {
-    return CheckCollisionPointRec(GetMousePosition(), rectangle);
+    return CheckCollisionPointRec(uiMousePosition(), rectangle);
 }
 
 std::string shortenPath(const std::string& value, std::size_t maxLength = 62) {
@@ -668,18 +680,18 @@ void updateFieldMouseSelection(AppState& app, int field, Rectangle rectangle, bo
     if (app.editField == field && app.draggingSelection) {
         if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
             const float textX = rectangle.x + 14.0f;
-            app.cursorPosition = textIndexAtX(app.draft, 15, GetMousePosition().x - textX);
+            app.cursorPosition = textIndexAtX(app.draft, 15, uiMousePosition().x - textX);
         } else {
             app.draggingSelection = false;
         }
     }
 
-    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(GetMousePosition(), rectangle)) {
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(uiMousePosition(), rectangle)) {
         if (app.editField != field) {
             beginEdit(app, field);
         }
         const float textX = rectangle.x + 14.0f;
-        app.cursorPosition = textIndexAtX(app.draft, 15, GetMousePosition().x - textX);
+        app.cursorPosition = textIndexAtX(app.draft, 15, uiMousePosition().x - textX);
         app.selectionAnchor = app.cursorPosition;
         app.draggingSelection = true;
     }
@@ -752,8 +764,10 @@ void drawField(AppState& app, const Palette& palette, const std::string& label, 
     const int textX = static_cast<int>(rectangle.x + 14);
     const int textY = static_cast<int>(rectangle.y + 13);
 
-    BeginScissorMode(static_cast<int>(rectangle.x + 1), static_cast<int>(rectangle.y + 1),
-                     static_cast<int>(rectangle.width - 2), static_cast<int>(rectangle.height - 2));
+    BeginScissorMode(static_cast<int>((rectangle.x + 1) * gUiScale),
+                     static_cast<int>((rectangle.y + 1) * gUiScale),
+                     static_cast<int>((rectangle.width - 2) * gUiScale),
+                     static_cast<int>((rectangle.height - 2) * gUiScale));
     if (active && hasEditSelection(app)) {
         const int selectionX = textX + measureText(app.draft.substr(
             0, static_cast<std::size_t>(editSelectionStart(app))), 15);
@@ -844,6 +858,117 @@ void openConfigFolder(const std::string& path) {
 }
 
 #ifdef _WIN32
+HANDLE gSingleInstanceMutex = nullptr;
+
+bool activateExistingInstance() {
+    HWND window = nullptr;
+    for (int attempt = 0; attempt < 40 && window == nullptr; ++attempt) {
+        window = FindWindowW(nullptr, L"Codex API Switcher");
+        if (window == nullptr) {
+            Sleep(50);
+        }
+    }
+    if (window == nullptr) {
+        return false;
+    }
+
+    ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+    BringWindowToTop(window);
+    SetForegroundWindow(window);
+    return true;
+}
+
+bool acquireSingleInstance() {
+    gSingleInstanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\CodexApiSwitcher.SingleInstance");
+    if (gSingleInstanceMutex == nullptr) {
+        return true;
+    }
+    if (GetLastError() != ERROR_ALREADY_EXISTS) {
+        return true;
+    }
+
+    CloseHandle(gSingleInstanceMutex);
+    gSingleInstanceMutex = nullptr;
+    activateExistingInstance();
+    return false;
+}
+
+void releaseSingleInstance() {
+    if (gSingleInstanceMutex != nullptr) {
+        ReleaseMutex(gSingleInstanceMutex);
+        CloseHandle(gSingleInstanceMutex);
+        gSingleInstanceMutex = nullptr;
+    }
+}
+
+void sizeAndCenterWindow(HWND window) {
+    POINT cursor = {};
+    GetCursorPos(&cursor);
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO monitorInfo = {};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    if (GetMonitorInfoW(monitor, &monitorInfo) == 0) {
+        return;
+    }
+
+    SetWindowPos(window, nullptr, monitorInfo.rcWork.left, monitorInfo.rcWork.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    const UINT dpi = GetDpiForWindow(window);
+    const float dpiScale = static_cast<float>(dpi == 0 ? USER_DEFAULT_SCREEN_DPI : dpi) /
+                           static_cast<float>(USER_DEFAULT_SCREEN_DPI);
+    const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+    const LONG_PTR extendedStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    const int workWidth = monitorInfo.rcWork.right - monitorInfo.rcWork.left;
+    const int workHeight = monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
+    const int margin = std::max(16, static_cast<int>(std::round(24.0f * dpiScale)));
+
+    float scale = dpiScale;
+    RECT windowRectangle = {};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        windowRectangle = {
+            0,
+            0,
+            static_cast<LONG>(std::round(kDefaultWindowWidth * scale)),
+            static_cast<LONG>(std::round(kDefaultWindowHeight * scale))
+        };
+        AdjustWindowRectExForDpi(&windowRectangle, static_cast<DWORD>(style), FALSE,
+                                 static_cast<DWORD>(extendedStyle), dpi);
+        const int outerWidth = windowRectangle.right - windowRectangle.left;
+        const int outerHeight = windowRectangle.bottom - windowRectangle.top;
+        const float fit = std::min(
+            static_cast<float>(workWidth - margin * 2) / static_cast<float>(outerWidth),
+            static_cast<float>(workHeight - margin * 2) / static_cast<float>(outerHeight));
+        scale *= std::min(1.0f, fit);
+    }
+
+    windowRectangle = {
+        0,
+        0,
+        static_cast<LONG>(std::round(kDefaultWindowWidth * scale)),
+        static_cast<LONG>(std::round(kDefaultWindowHeight * scale))
+    };
+    AdjustWindowRectExForDpi(&windowRectangle, static_cast<DWORD>(style), FALSE,
+                             static_cast<DWORD>(extendedStyle), dpi);
+
+    const int outerWidth = windowRectangle.right - windowRectangle.left;
+    const int outerHeight = windowRectangle.bottom - windowRectangle.top;
+    const int x = monitorInfo.rcWork.left + (workWidth - outerWidth) / 2;
+    const int y = monitorInfo.rcWork.top + (workHeight - outerHeight) / 2;
+    SetWindowPos(window, nullptr, x, y, outerWidth, outerHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+float currentUiScale(int width, int height) {
+    HWND window = static_cast<HWND>(GetWindowHandle());
+    const UINT dpi = window == nullptr ? USER_DEFAULT_SCREEN_DPI : GetDpiForWindow(window);
+    const float dpiScale = static_cast<float>(dpi == 0 ? USER_DEFAULT_SCREEN_DPI : dpi) /
+                           static_cast<float>(USER_DEFAULT_SCREEN_DPI);
+    const float widthScale = static_cast<float>(width) / kMinimumLayoutWidth;
+    const float heightScale = static_cast<float>(height) / kMinimumLayoutHeight;
+    return std::max(0.5f, std::min({dpiScale, widthScale, heightScale}));
+}
+
 void applyApplicationIcon() {
     HWND window = static_cast<HWND>(GetWindowHandle());
     if (window == nullptr) {
@@ -865,6 +990,12 @@ void applyApplicationIcon() {
 } // namespace
 
 int main() {
+#ifdef _WIN32
+    if (!acquireSingleInstance()) {
+        return 0;
+    }
+#endif
+
     AppState app;
     app.configPath = ConfigManager::defaultPath();
     std::string loadError;
@@ -880,10 +1011,11 @@ int main() {
         }
     }
 
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_WINDOW_HIGHDPI | FLAG_MSAA_4X_HINT);
-    InitWindow(1200, 760, "Codex API Switcher");
-    SetWindowMinSize(960, 640);
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT | FLAG_WINDOW_HIDDEN);
+    InitWindow(kDefaultWindowWidth, kDefaultWindowHeight, "Codex API Switcher");
+    SetWindowMinSize(kMinimumWindowWidth, kMinimumWindowHeight);
 #ifdef _WIN32
+    sizeAndCenterWindow(static_cast<HWND>(GetWindowHandle()));
     applyApplicationIcon();
 #endif
     gAppFontShader = LoadShaderFromMemory(nullptr, kSdfFragmentShader);
@@ -896,18 +1028,24 @@ int main() {
     }
     SetTargetFPS(60);
     SetExitKey(KEY_NULL);
+    ClearWindowState(FLAG_WINDOW_HIDDEN);
 
     const Palette palette;
     while (!WindowShouldClose()) {
+        const int screenWidth = GetScreenWidth();
+        const int screenHeight = GetScreenHeight();
+        gUiScale = currentUiScale(screenWidth, screenHeight);
+        const int width = static_cast<int>(screenWidth / gUiScale);
+        const int height = static_cast<int>(screenHeight / gUiScale);
         captureTextInput(app);
-        const int width = GetScreenWidth();
-        const int height = GetScreenHeight();
 
         BeginDrawing();
         ClearBackground(palette.background);
+        BeginMode2D({{0.0f, 0.0f}, {0.0f, 0.0f}, 0.0f, gUiScale});
         drawSidebar(app, palette, height);
         drawMainPanel(app, palette, width, height);
         drawText("Ctrl+S  Use provider", 340, height - 28, 12, palette.muted);
+        EndMode2D();
         EndDrawing();
 
         if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_S)) {
@@ -925,5 +1063,8 @@ int main() {
         UnloadShader(gAppFontShader);
     }
     CloseWindow();
+#ifdef _WIN32
+    releaseSingleInstance();
+#endif
     return 0;
 }

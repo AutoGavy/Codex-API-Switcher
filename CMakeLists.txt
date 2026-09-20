@@ -1,9 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
-project(CodexApiSwitcher VERSION 1.0.2 LANGUAGES CXX)
+project(CodexApiSwitcher VERSION 1.0.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 set(RAYLIB_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../raylib" CACHE PATH "Path to the raylib source tree")
 if(NOT EXISTS "${RAYLIB_SOURCE_DIR}/CMakeLists.txt")
@@ -18,6 +22,7 @@ add_executable(codex_api_switcher WIN32
     src/config_manager.cpp
     src/config_manager.h
     app.rc
+    app.manifest
     resource.h
 )
 

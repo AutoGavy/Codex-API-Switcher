@@ -5,6 +5,8 @@ Codex API Switcher is a Windows desktop utility written in C++20 with raylib and
 ## Features
 
 - Dark, resizable desktop GUI.
+- Per-monitor DPI scaling with automatic sizing and centered startup placement.
+- Single-instance behavior that restores the existing window when launched again.
 - A fixed, non-removable `Default` provider for Codex's built-in `openai` provider and ChatGPT account login.
 - Add, edit, select, and remove custom providers.
 - Microsoft YaHei regular UI font with SDF and high-DPI rendering.
