@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
@@ -14,26 +15,41 @@
 
 namespace {
 
+constexpr const char* kManagedHeader = "# Managed by Codex API Switcher";
+
 bool startsWith(const std::string& value, const std::string& prefix) {
     return value.rfind(prefix, 0) == 0;
 }
 
 std::string stripInlineComment(const std::string& value) {
-    bool quoted = false;
+    bool doubleQuoted = false;
+    bool singleQuoted = false;
     bool escaped = false;
     for (std::size_t index = 0; index < value.size(); ++index) {
         const char current = value[index];
-        if (current == '\\' && quoted && !escaped) {
-            escaped = true;
+        if (doubleQuoted) {
+            if (escaped) {
+                escaped = false;
+            } else if (current == '\\') {
+                escaped = true;
+            } else if (current == '"') {
+                doubleQuoted = false;
+            }
             continue;
         }
-        if (current == '"' && !escaped) {
-            quoted = !quoted;
+        if (singleQuoted) {
+            if (current == '\'') {
+                singleQuoted = false;
+            }
+            continue;
         }
-        if (current == '#' && !quoted) {
+        if (current == '"') {
+            doubleQuoted = true;
+        } else if (current == '\'') {
+            singleQuoted = true;
+        } else if (current == '#') {
             return value.substr(0, index);
         }
-        escaped = false;
     }
     return value;
 }
@@ -226,6 +242,7 @@ bool ConfigManager::save(const std::string& path, const ConfigData& data, std::s
     }
     const bool defaultIsActive = data.activeProvider.empty() || data.activeProvider == "openai";
     bool activeProviderFound = defaultIsActive;
+    std::unordered_set<std::string> seenProviderIds;
     for (const Provider& provider : data.providers) {
         if (provider.builtIn) {
             continue;
@@ -236,6 +253,10 @@ bool ConfigManager::save(const std::string& path, const ConfigData& data, std::s
         }
         if (!isSafeProviderId(provider.id)) {
             error = "Provider ID may only use letters, numbers, '_' and '-'";
+            return false;
+        }
+        if (!seenProviderIds.insert(provider.id).second) {
+            error = "Duplicate provider ID: " + provider.id;
             return false;
         }
         if (provider.baseUrl.empty()) {
@@ -266,6 +287,9 @@ bool ConfigManager::save(const std::string& path, const ConfigData& data, std::s
     std::string line;
     std::string currentSection;
     while (std::getline(source, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
         const std::string cleaned = trim(stripInlineComment(line));
         if (!cleaned.empty() && cleaned.front() == '[' && cleaned.back() == ']') {
             currentSection = trim(cleaned.substr(1, cleaned.size() - 2));
@@ -274,6 +298,9 @@ bool ConfigManager::save(const std::string& path, const ConfigData& data, std::s
             continue;
         }
         if (currentSection.empty()) {
+            if (trim(line) == kManagedHeader) {
+                continue;
+            }
             const std::size_t separator = cleaned.find('=');
             if (separator != std::string::npos) {
                 const std::string key = trim(cleaned.substr(0, separator));
@@ -285,20 +312,32 @@ bool ConfigManager::save(const std::string& path, const ConfigData& data, std::s
         keptLines.push_back(line);
     }
 
+    std::size_t firstKept = 0;
+    while (firstKept < keptLines.size() && trim(keptLines[firstKept]).empty()) {
+        ++firstKept;
+    }
+    std::size_t lastKept = keptLines.size();
+    while (lastKept > firstKept && trim(keptLines[lastKept - 1]).empty()) {
+        --lastKept;
+    }
+
     std::ostringstream output;
-    output << "# Managed by Codex API Switcher\n";
+    output << kManagedHeader << '\n';
     if (!defaultIsActive) {
-        output << "model_provider = " << quoteTomlString(data.activeProvider) << "\n";
+        output << "model_provider = " << quoteTomlString(data.activeProvider) << '\n';
     }
-    output << "model = " << quoteTomlString(data.model) << "\n\n";
-    for (const std::string& keptLine : keptLines) {
-        output << keptLine << '\n';
+    output << "model = " << quoteTomlString(data.model) << '\n';
+    if (firstKept < lastKept) {
+        output << '\n';
+        for (std::size_t index = firstKept; index < lastKept; ++index) {
+            output << keptLines[index] << '\n';
+        }
     }
-    output << '\n';
     for (const Provider& provider : data.providers) {
         if (provider.id.empty() || provider.builtIn || isReservedProviderId(provider.id)) {
             continue;
         }
+        output << '\n';
         output << "[model_providers." << provider.id << "]\n";
         if (!provider.name.empty()) {
             output << "name = " << quoteTomlString(provider.name) << '\n';
@@ -313,7 +352,6 @@ bool ConfigManager::save(const std::string& path, const ConfigData& data, std::s
         if (!provider.wireApi.empty()) {
             output << "wire_api = " << quoteTomlString(provider.wireApi) << '\n';
         }
-        output << '\n';
     }
 
     try {
@@ -335,7 +373,7 @@ bool ConfigManager::save(const std::string& path, const ConfigData& data, std::s
             return false;
         }
 #ifdef _WIN32
-        if (MoveFileExA(temporary.string().c_str(), target.string().c_str(),
+        if (MoveFileExW(temporary.c_str(), target.c_str(),
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
             std::error_code cleanupError;
             std::filesystem::remove(temporary, cleanupError);
@@ -366,6 +404,9 @@ std::string ConfigManager::trim(const std::string& value) {
 }
 
 std::string ConfigManager::parseTomlString(const std::string& value) {
+    if (value.size() >= 2 && value.front() == '\'' && value.back() == '\'') {
+        return value.substr(1, value.size() - 2);
+    }
     if (value.size() < 2 || value.front() != '"' || value.back() != '"') {
         return value;
     }
@@ -376,6 +417,10 @@ std::string ConfigManager::parseTomlString(const std::string& value) {
         if (escaped) {
             if (current == 'n') {
                 result.push_back('\n');
+            } else if (current == 'r') {
+                result.push_back('\r');
+            } else if (current == 't') {
+                result.push_back('\t');
             } else {
                 result.push_back(current);
             }

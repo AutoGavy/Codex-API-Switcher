@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -19,6 +20,7 @@
 #define DrawTextExW CodexWin32DrawTextExW
 #define Rectangle CodexWin32Rectangle
 #include <windows.h>
+#include <shellapi.h>
 #undef DrawTextEx
 #undef DrawText
 #undef Rectangle
@@ -68,6 +70,7 @@ struct AppState {
     int selectionAnchor = 0;
     bool draggingSelection = false;
     double backspaceRepeatAt = 0.0;
+    double deleteRepeatAt = 0.0;
     std::vector<EditSnapshot> editUndoHistory;
     bool dirty = false;
     double statusUntil = 0.0;
@@ -262,6 +265,7 @@ void resetEditInteraction(AppState& app) {
     app.selectionAnchor = 0;
     app.draggingSelection = false;
     app.backspaceRepeatAt = 0.0;
+    app.deleteRepeatAt = 0.0;
     app.editUndoHistory.clear();
 }
 
@@ -399,6 +403,7 @@ void beginEdit(AppState& app, int field) {
         app.selectionAnchor = app.cursorPosition;
         app.draggingSelection = false;
         app.backspaceRepeatAt = 0.0;
+        app.deleteRepeatAt = 0.0;
     }
 }
 
@@ -429,8 +434,8 @@ void insertEditText(AppState& app, const std::string& text) {
 
     const int start = editSelectionStart(app);
     const int end = editSelectionEnd(app);
-    const std::size_t remaining = 180U -
-        (app.draft.size() - static_cast<std::size_t>(end - start));
+    const std::size_t keptLength = app.draft.size() - static_cast<std::size_t>(end - start);
+    const std::size_t remaining = keptLength < 180U ? (180U - keptLength) : 0U;
     filtered.resize(std::min(filtered.size(), remaining));
     if (filtered.empty()) {
         return;
@@ -460,6 +465,21 @@ bool deletePreviousEditCharacter(AppState& app) {
     return true;
 }
 
+bool deleteNextEditCharacter(AppState& app) {
+    if (hasEditSelection(app)) {
+        deleteEditSelection(app);
+        return true;
+    }
+    if (app.cursorPosition < 0 || app.cursorPosition >= static_cast<int>(app.draft.size())) {
+        return false;
+    }
+    app.editUndoHistory.push_back({app.draft, app.cursorPosition, app.selectionAnchor});
+    app.draft.erase(static_cast<std::size_t>(app.cursorPosition), 1);
+    app.selectionAnchor = app.cursorPosition;
+    app.dirty = true;
+    return true;
+}
+
 bool isControlDown() {
     return IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
 }
@@ -481,6 +501,7 @@ void undoEdit(AppState& app) {
     app.editUndoHistory.pop_back();
     app.draggingSelection = false;
     app.backspaceRepeatAt = 0.0;
+    app.deleteRepeatAt = 0.0;
     app.dirty = true;
 }
 
@@ -566,6 +587,16 @@ void captureTextInput(AppState& app) {
         app.backspaceRepeatAt = 0.0;
     }
 
+    if (IsKeyPressed(KEY_DELETE)) {
+        deleteNextEditCharacter(app);
+        app.deleteRepeatAt = GetTime() + 0.35;
+    } else if (IsKeyDown(KEY_DELETE) && GetTime() >= app.deleteRepeatAt) {
+        deleteNextEditCharacter(app);
+        app.deleteRepeatAt = GetTime() + 0.05;
+    } else if (!IsKeyDown(KEY_DELETE)) {
+        app.deleteRepeatAt = 0.0;
+    }
+
     int character = GetCharPressed();
     while (character > 0) {
         if (character >= 32 && character <= 126) {
@@ -587,15 +618,15 @@ void useSelectedProvider(AppState& app) {
         showStatus(app, "Add a provider before applying", Palette{}.danger);
         return;
     }
-    if (app.selected >= 0 && app.selected < static_cast<int>(app.data.providers.size())) {
-        const Provider& provider = app.data.providers[app.selected];
-        app.data.activeProvider = isDefaultProvider(provider) ? "" : provider.id;
-        if (!provider.model.empty()) {
-            app.data.model = provider.model;
-        }
+    ConfigData nextData = app.data;
+    if (app.selected >= 0 && app.selected < static_cast<int>(nextData.providers.size())) {
+        const Provider& provider = nextData.providers[app.selected];
+        nextData.activeProvider = isDefaultProvider(provider) ? "" : provider.id;
+        nextData.model = provider.model;
     }
     std::string error;
-    if (app.manager.save(app.configPath, app.data, error)) {
+    if (app.manager.save(app.configPath, nextData, error)) {
+        app.data = std::move(nextData);
         app.dirty = false;
         if (app.data.activeProvider.empty()) {
             showStatus(app, "Applied Default; ChatGPT login is active", Palette{}.success);
@@ -830,9 +861,12 @@ void drawMainPanel(AppState& app, const Palette& palette, int width, int height)
     drawField(app, palette, "WIRE API", 5, {left + 312.0f, 424, 270, 46});
 
     const Rectangle applyButton = {left, 500, 210, 42};
-    drawButton(applyButton, providerActive ? "Currently active" : "Use this provider", palette,
-               !providerActive, !providerActive);
-    if (!providerActive && clicked(applyButton)) {
+    const bool canApply = !providerActive || app.dirty;
+    const std::string applyLabel = providerActive
+        ? (app.dirty ? "Save changes" : "Currently active")
+        : "Use this provider";
+    drawButton(applyButton, applyLabel, palette, canApply, canApply);
+    if (canApply && clicked(applyButton)) {
         useSelectedProvider(app);
     }
     drawText(defaultProvider ? "Uses the Codex ChatGPT account; no API key variable is needed."
@@ -850,8 +884,8 @@ void drawMainPanel(AppState& app, const Palette& palette, int width, int height)
 
 void openConfigFolder(const std::string& path) {
 #ifdef _WIN32
-    const std::string command = "explorer.exe /select,\"" + path + "\"";
-    std::system(command.c_str());
+    const std::string arguments = "/select,\"" + path + "\"";
+    ShellExecuteA(nullptr, "open", "explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
 #else
     (void)path;
 #endif
@@ -1034,6 +1068,12 @@ int main() {
     while (!WindowShouldClose()) {
         const int screenWidth = GetScreenWidth();
         const int screenHeight = GetScreenHeight();
+        if (IsWindowMinimized() || screenWidth <= 0 || screenHeight <= 0) {
+            BeginDrawing();
+            ClearBackground(palette.background);
+            EndDrawing();
+            continue;
+        }
         gUiScale = currentUiScale(screenWidth, screenHeight);
         const int width = static_cast<int>(screenWidth / gUiScale);
         const int height = static_cast<int>(screenHeight / gUiScale);
@@ -1048,7 +1088,7 @@ int main() {
         EndMode2D();
         EndDrawing();
 
-        if (IsKeyDown(KEY_LEFT_CONTROL) && IsKeyPressed(KEY_S)) {
+        if (isControlDown() && IsKeyPressed(KEY_S)) {
             useSelectedProvider(app);
         }
         if (IsKeyPressed(KEY_F2)) {
